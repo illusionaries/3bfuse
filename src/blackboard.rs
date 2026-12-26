@@ -1,3 +1,5 @@
+pub mod recordings;
+
 use crate::auth::AuthManager;
 use crate::models::{
     AcademicTerm, Announcement, AssignmentAttempt, AssignmentSubmittedFile, ContentFile,

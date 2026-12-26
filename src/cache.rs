@@ -20,6 +20,18 @@ pub struct CacheStats {
     pub blob_bytes: u64,
 }
 
+// A seek can interrupt a FUSE open while its segment is still downloading.
+// Unpublished partial files are not tracked by the LRU.
+struct PartialDownload(PathBuf);
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 pub struct CacheStore {
     db: Arc<Mutex<Connection>>,
     blobs_dir: PathBuf,
@@ -320,6 +332,22 @@ impl CacheStore {
         bb: &BlackboardClient,
         url: &str,
     ) -> anyhow::Result<(PathBuf, u64)> {
+        self.cached_download(
+            url,
+            |path| async move { bb.download_to_path(url, &path).await },
+        )
+        .await
+    }
+
+    pub async fn cached_download<F, Fut>(
+        &self,
+        url: &str,
+        download: F,
+    ) -> anyhow::Result<(PathBuf, u64)>
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: Future<Output = anyhow::Result<u64>>,
+    {
         if let Some(hit) = self.lookup_blob(url).await {
             return Ok(hit);
         }
@@ -333,19 +361,13 @@ impl CacheStore {
 
         let sha = sha256_hex(url);
         let final_path = self.blobs_dir.join(&sha);
-        let tmp_path = self
-            .blobs_dir
-            .join(format!("{sha}.{}.tmp", std::process::id()));
-
-        let size = match bb.download_to_path(url, &tmp_path).await {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(e);
-            }
-        };
-
-        tokio::fs::rename(&tmp_path, &final_path).await?;
+        let mut partial = PartialDownload(
+            self.blobs_dir
+                .join(format!("{sha}.{}.tmp", std::process::id())),
+        );
+        let size = download(partial.0.clone()).await?;
+        tokio::fs::rename(&partial.0, &final_path).await?;
+        partial.0.clear();
 
         let now = now_unix();
         let url_owned = url.to_string();
@@ -451,7 +473,7 @@ impl CacheStore {
     }
 }
 
-fn sha256_hex(input: &str) -> String {
+pub(crate) fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let digest = hasher.finalize();
@@ -472,6 +494,42 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn segments_share_downloads_and_clean_up_interrupted_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("3bfuse-hls-test-{}", rand::random::<u64>()));
+        let paths = AppPaths {
+            config_dir: dir.join("cfg"),
+            cache_dir: dir.join("cache"),
+        };
+        let store = CacheStore::open(&paths, 1).unwrap();
+        let calls = AtomicUsize::new(0);
+        let get = || {
+            store.cached_download("hls:1", |path| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::fs::write(path, b"segment").await?;
+                Ok(7)
+            })
+        };
+        let (first, second) = tokio::join!(get(), get());
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let ready = tokio::sync::Notify::new();
+        let cancelled = store.cached_download("hls:2", |path| async {
+            tokio::fs::write(path, b"partial").await?;
+            ready.notify_one();
+            std::future::pending().await
+        });
+        tokio::select! {
+            _=ready.notified()=>{},
+            _=cancelled=>panic!("expected pending download"),
+        }
+        assert_eq!(std::fs::read_dir(paths.blobs_dir()).unwrap().count(), 1);
+        assert_eq!(store.stats_sync().blob_bytes, 7);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn kv_head_and_fetch_cached_roundtrip() {

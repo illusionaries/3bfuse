@@ -10,6 +10,7 @@ pub const CATALOG: Catalog = Catalog {
         attachments: "Attachments",
         submissions: "Submissions",
         announcements: "Announcements",
+        recordings: "Recordings",
         grades_file: "Grades.md",
         readme_file: "README.md",
         info_file: "INFO.md",

@@ -10,6 +10,7 @@ pub const CATALOG: Catalog = Catalog {
         attachments: "附件",
         submissions: "提交记录",
         announcements: "公告",
+        recordings: "课堂实录",
         grades_file: "成绩.md",
         readme_file: "说明.md",
         info_file: "说明.md",

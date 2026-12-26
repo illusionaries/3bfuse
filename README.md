@@ -8,6 +8,7 @@ Mount Peking University Blackboard (`course.pku.edu.cn`) as a clean, read-only *
   - `Current/` symlink to the latest semester + `Terms/<YYYY-YYYY-N>/<Course>/` (+ `Uncategorized/` if needed)
   - `Contents/` mirroring Blackboard folders & items with order prefixes (`01-`, `02-`) and **no flattening** (item titles are always preserved as subdirectories)
   - `Assignments/` curated per-assignment folders (`INFO.md`, `Attachments/`, `Submissions/`), linked from `Contents/` via relative symlinks
+  - `Recordings/` (课堂实录) with local HLS playlists for published lecture replays and on-demand segment caching
   - `Announcements/` dated Markdown files (`YYYY-MM-DD_<Title>.md`)
   - `Grades.md` Markdown gradebook summary
 - **Pure Rust & Cross-Platform (macOS + Linux)**:
@@ -72,7 +73,6 @@ cargo build --release
 3bfuse agent status
 3bfuse agent uninstall
 ```
-
 ## License
 
 MIT

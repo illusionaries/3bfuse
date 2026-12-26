@@ -1,3 +1,4 @@
+use crate::blackboard::recordings::{MediaFile, Playlist};
 use crate::blackboard::{BlackboardClient, RemoteFileHead};
 use crate::cache::{CacheStats, CacheStore};
 use crate::models::{
@@ -60,6 +61,17 @@ pub trait BlackboardSource: Send + Sync + 'static {
         column_id: &'a str,
         ttl_secs: u64,
     ) -> BoxFuture<'a, anyhow::Result<Vec<AssignmentAttempt>>>;
+
+    fn recording_names<'a>(&'a self, course: &'a str)
+    -> BoxFuture<'a, anyhow::Result<Vec<String>>>;
+
+    fn playback<'a>(
+        &'a self,
+        course: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Playlist>>;
+
+    fn segment<'a>(&'a self, file: &'a MediaFile) -> BoxFuture<'a, anyhow::Result<(PathBuf, u64)>>;
 
     fn resolve_head<'a>(&'a self, url: &'a str, ttl_secs: u64) -> BoxFuture<'a, RemoteFileHead>;
 
@@ -230,6 +242,31 @@ impl BlackboardSource for LiveBlackboardRepo {
                 .fetch_cached(&key, ttl_secs, || {
                     self.bb
                         .assignment_attempts(course_id, content_id, column_id)
+                })
+                .await
+        })
+    }
+
+    fn recording_names<'a>(
+        &'a self,
+        course: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+        Box::pin(self.bb.recording_names(course))
+    }
+
+    fn playback<'a>(
+        &'a self,
+        course: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Playlist>> {
+        Box::pin(self.bb.playback(course, name))
+    }
+
+    fn segment<'a>(&'a self, file: &'a MediaFile) -> BoxFuture<'a, anyhow::Result<(PathBuf, u64)>> {
+        Box::pin(async move {
+            self.cache
+                .cached_download(&file.cache_id(), |path| async move {
+                    self.bb.download_segment(file, &path).await
                 })
                 .await
         })

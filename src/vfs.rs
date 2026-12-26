@@ -1,3 +1,4 @@
+use crate::blackboard::recordings::MediaFile;
 use crate::cache::CacheStats;
 use crate::config::Config;
 use crate::i18n::I18n;
@@ -132,6 +133,22 @@ pub enum NodeKind {
         attempt: AssignmentAttempt,
         is_current: bool,
     },
+    RecordingsDir {
+        course_id: String,
+        is_current: bool,
+    },
+    SegmentsDir {
+        course_id: String,
+        names: Arc<Vec<String>>,
+    },
+    PlaybackDir {
+        course_id: String,
+        name: String,
+    },
+    MediaFile {
+        file: MediaFile,
+        size: Option<u64>,
+    },
     AnnouncementsDir {
         course_id: String,
         is_current: bool,
@@ -177,6 +194,7 @@ impl Node {
         match &self.kind {
             NodeKind::CurrentSymlink { .. } | NodeKind::Symlink { .. } => FsFileType::Symlink,
             NodeKind::VirtualFile { .. }
+            | NodeKind::MediaFile { .. }
             | NodeKind::LazyGradesFile { .. }
             | NodeKind::RemoteFile { .. } => FsFileType::RegularFile,
             _ => FsFileType::Directory,
@@ -192,7 +210,9 @@ impl Node {
             NodeKind::LazyGradesFile { cached, .. } => {
                 cached.as_ref().map(|c| c.len() as u64).unwrap_or(0)
             }
-            NodeKind::RemoteFile { size, .. } => size.unwrap_or(0),
+            NodeKind::RemoteFile { size, .. } | NodeKind::MediaFile { size, .. } => {
+                size.unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -371,6 +391,13 @@ impl Vfs {
                             cached: old_cached.clone(),
                             fetched_at: *old_fetched,
                         };
+                    }
+                    (
+                        NodeKind::SegmentsDir { names: old, .. },
+                        NodeKind::SegmentsDir { names: new, .. },
+                    ) if old != new => {
+                        node.loaded_at = None;
+                        node.kind = kind;
                     }
                     _ => node.kind = kind,
                 }
@@ -564,6 +591,25 @@ impl Vfs {
                 course_id,
                 is_current,
             } => self.load_course_sections(ino, course_id, *is_current),
+            NodeKind::RecordingsDir { course_id, .. } => {
+                self.load_recordings(ino, course_id).await?
+            }
+            NodeKind::SegmentsDir { course_id, names } => names
+                .iter()
+                .map(|name| {
+                    self.media_child(
+                        ino,
+                        recording_id(name),
+                        NodeKind::PlaybackDir {
+                            course_id: course_id.clone(),
+                            name: name.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            NodeKind::PlaybackDir { course_id, name } => {
+                self.load_playback(ino, course_id, name).await?
+            }
             NodeKind::ContentsRoot {
                 course_id,
                 is_current,
@@ -668,6 +714,7 @@ impl Vfs {
             NodeKind::Root | NodeKind::TermsDir => self.ttl_for(true),
             NodeKind::TermDir { is_current, .. }
             | NodeKind::CourseDir { is_current, .. }
+            | NodeKind::RecordingsDir { is_current, .. }
             | NodeKind::ContentsRoot { is_current, .. }
             | NodeKind::ContentFolder { is_current, .. }
             | NodeKind::ContentItemDir { is_current, .. }
@@ -687,6 +734,23 @@ impl Vfs {
         };
         match node.kind {
             NodeKind::VirtualFile { content } => Ok(OpenFileBacking::Memory(content)),
+            NodeKind::MediaFile { file, .. } => {
+                let (path, exact_size) = self.source.segment(&file).await?;
+                if let Some(Node {
+                    kind: NodeKind::MediaFile { size, .. },
+                    ..
+                }) = self.nodes.write().get_mut(&ino)
+                {
+                    *size = Some(exact_size);
+                }
+                // No HEAD storm on stat: the size is unknown until first open.
+                // Always bypass stale kernel pages, including on repeated seeks.
+                Ok(OpenFileBacking::DiskFile {
+                    path,
+                    size: exact_size,
+                    direct_io: true,
+                })
+            }
             NodeKind::LazyGradesFile {
                 course_id,
                 is_current,
@@ -990,6 +1054,14 @@ impl Vfs {
                 },
             ),
             (
+                p.recordings.to_string(),
+                format!("course:{course_id}:recordings"),
+                NodeKind::RecordingsDir {
+                    course_id: course_id.to_owned(),
+                    is_current,
+                },
+            ),
+            (
                 p.announcements.to_string(),
                 format!("course:{course_id}:announcements"),
                 NodeKind::AnnouncementsDir {
@@ -1020,6 +1092,82 @@ impl Vfs {
                 }
             })
             .collect()
+    }
+
+    fn media_child(&self, parent: u64, name: String, kind: NodeKind) -> DirChild {
+        let (ino, file_type) = self.upsert_node(
+            format!("media:{parent}:{name}"),
+            parent,
+            kind,
+            self.mount_time,
+        );
+        DirChild {
+            name,
+            ino,
+            file_type,
+        }
+    }
+
+    async fn load_recordings(&self, parent: u64, course: &str) -> anyhow::Result<Vec<DirChild>> {
+        let names = self.source.recording_names(course).await?;
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        // One local, single-variant master per lesson. Even stat() on the whole
+        // directory won't establish a player session for every recording.
+        let mut children = Vec::with_capacity(names.len() + 1);
+        for name in &names {
+            let id = recording_id(name);
+            let master = format!(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\n.segments/{id}/index.m3u8\n"
+            );
+            children.push(self.media_child(
+                parent,
+                format!("{name}.m3u8"),
+                NodeKind::VirtualFile {
+                    content: Arc::new(master.into_bytes()),
+                },
+            ));
+        }
+        children.push(self.media_child(
+            parent,
+            ".segments".into(),
+            NodeKind::SegmentsDir {
+                course_id: course.to_owned(),
+                names: Arc::new(names),
+            },
+        ));
+        Ok(children)
+    }
+
+    async fn load_playback(
+        &self,
+        parent: u64,
+        course: &str,
+        name: &str,
+    ) -> anyhow::Result<Vec<DirChild>> {
+        let playlist = self.source.playback(course, name).await?;
+        let mut children = Vec::with_capacity(playlist.files.len() + playlist.keys.len() + 1);
+        children.push(self.media_child(
+            parent,
+            "index.m3u8".into(),
+            NodeKind::VirtualFile {
+                content: Arc::new(playlist.text.into_bytes()),
+            },
+        ));
+        for (name, key) in playlist.keys {
+            children.push(self.media_child(
+                parent,
+                name,
+                NodeKind::VirtualFile {
+                    content: Arc::new(key),
+                },
+            ));
+        }
+        for (name, file) in playlist.files {
+            children.push(self.media_child(parent, name, NodeKind::MediaFile { file, size: None }));
+        }
+        Ok(children)
     }
 
     async fn load_content_folder(
@@ -1569,9 +1717,16 @@ impl Vfs {
     }
 }
 
+fn recording_id(name: &str) -> String {
+    crate::cache::sha256_hex(name)[..16].to_owned()
+}
+
 fn node_course_id(kind: &NodeKind) -> Option<&str> {
     match kind {
         NodeKind::CourseDir { course_id, .. }
+        | NodeKind::RecordingsDir { course_id, .. }
+        | NodeKind::SegmentsDir { course_id, .. }
+        | NodeKind::PlaybackDir { course_id, .. }
         | NodeKind::ContentsRoot { course_id, .. }
         | NodeKind::ContentFolder { course_id, .. }
         | NodeKind::ContentItemDir { course_id, .. }
@@ -1599,12 +1754,16 @@ mod tests {
 
     struct MockSource {
         enrollments_calls: AtomicUsize,
+        playback_calls: AtomicUsize,
+        segment_calls: AtomicUsize,
     }
 
     impl MockSource {
         fn new() -> Self {
             Self {
                 enrollments_calls: AtomicUsize::new(0),
+                playback_calls: AtomicUsize::new(0),
+                segment_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -1867,6 +2026,26 @@ mod tests {
             })
         }
 
+        fn recording_names<'a>(&'a self, _: &'a str) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+            Box::pin(async { Ok(vec!["第一讲".into(), "第二讲".into()]) })
+        }
+        fn playback<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, anyhow::Result<crate::blackboard::recordings::Playlist>> {
+            self.playback_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(crate::blackboard::recordings::mock_playlist())
+        }
+        fn segment<'a>(
+            &'a self,
+            file: &'a MediaFile,
+        ) -> BoxFuture<'a, anyhow::Result<(PathBuf, u64)>> {
+            self.segment_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(!file.cache_id().contains("private"));
+            Box::pin(async { Ok((PathBuf::from("cached-segment"), 42)) })
+        }
+
         fn resolve_head<'a>(&'a self, _url: &'a str, _ttl: u64) -> BoxFuture<'a, RemoteFileHead> {
             Box::pin(async {
                 RemoteFileHead {
@@ -1975,6 +2154,59 @@ mod tests {
             vfs_zh.readlink(zh_link).await.as_deref(),
             Some("../../作业/01-HW1")
         );
+    }
+
+    #[tokio::test]
+    async fn recordings_are_local_lazy_and_seekable() {
+        let src = Arc::new(MockSource::new());
+        let vfs = Arc::new(Vfs::new(
+            src.clone(),
+            Config::default(),
+            I18n::new(Locale::Zh, false),
+        ));
+        let root = "/学期/2026-2027-1/操作系统/课堂实录";
+        let master = vfs
+            .resolve_path(&format!("{root}/第二讲.m3u8"))
+            .await
+            .unwrap()
+            .unwrap();
+        let OpenFileBacking::Memory(data) = vfs.open_file(master).await.unwrap() else {
+            panic!()
+        };
+        let link = std::str::from_utf8(&data).unwrap().lines().last().unwrap();
+        assert!(link.starts_with(".segments/"));
+        assert_eq!(src.playback_calls.load(Ordering::SeqCst), 0);
+        let path = format!("{root}/{link}");
+        let (a, b) = tokio::join!(vfs.resolve_path(&path), vfs.resolve_path(&path));
+        let index = a.unwrap().unwrap();
+        assert_eq!(Some(index), b.unwrap());
+        assert_eq!(src.playback_calls.load(Ordering::SeqCst), 1);
+        let OpenFileBacking::Memory(data) = vfs.open_file(index).await.unwrap() else {
+            panic!()
+        };
+        let text = std::str::from_utf8(&data).unwrap();
+        assert!(!text.contains("private"));
+        let second = text.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap();
+        let file = vfs
+            .lookup(vfs.get_node(index).unwrap().parent, second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src.segment_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            vfs.open_file(file.ino).await.unwrap(),
+            OpenFileBacking::DiskFile {
+                size: 42,
+                direct_io: true,
+                ..
+            }
+        ));
+        assert_eq!(vfs.getattr(file.ino).await.unwrap().size, 42);
+        assert_eq!(src.segment_calls.load(Ordering::SeqCst), 1);
+        vfs.refresh(Some(root)).unwrap();
+        vfs.resolve_path(&path).await.unwrap().unwrap();
+        assert_eq!(src.playback_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(I18n::new(Locale::Zh, true).paths().recordings, "Recordings");
     }
 
     #[tokio::test]

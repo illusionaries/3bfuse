@@ -2,6 +2,7 @@ mod en;
 mod zh;
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -77,6 +78,7 @@ pub struct PathLabels {
     pub attachments: &'static str,
     pub submissions: &'static str,
     pub announcements: &'static str,
+    pub recordings: &'static str,
     pub grades_file: &'static str,
     pub readme_file: &'static str,
     pub info_file: &'static str,
